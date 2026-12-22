@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""Record meetings, transcribe audio, and generate summaries via OpenRouter."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import tty
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+DEFAULT_MODEL = "google/gemini-3.8-flash"
+MAX_OUTPUT_TOKENS = 65536
+# Inline base64 inflates file size by ~33%; split larger files into chunks.
+MAX_INLINE_AUDIO_BYTES = 10 * 1024 * 1024
+CHUNK_DURATION_SECONDS = 900  # 15 minutes
+RECORDINGS_DIR = Path.home() / "Recordings"
+
+# Formats accepted directly by OpenRouter/Gemini input_audio without conversion.
+SUPPORTED_AUDIO_FORMATS = {
+    ".ogg": "ogg",
+    ".opus": "opus",
+    ".mp3": "mp3",
+    ".wav": "wav",
+    ".flac": "flac",
+    ".m4a": "m4a",
+    ".aac": "aac",
+    ".webm": "webm",
+    ".aiff": "aiff",
+    ".aif": "aiff",
+}
+
+TRANSCRIBE_PROMPT = (
+    "Transcribe this audio recording verbatim. "
+    "Label all dialogue clearly by speaker (e.g., Speaker 1, Speaker 2). "
+    "Do not include timestamps."
+)
+
+SUMMARY_PROMPT_TEMPLATE = """You are summarizing a meeting transcript.
+
+Instructions:
+1. Identify the main subject of discussion. Skip any unrelated small talk (such as weather, greetings, technical setup checks, or casual chatter at the start/end of the call).
+2. Write a concise Markdown document containing:
+   - A heading (`# ...`) naming the main subject of the meeting.
+   - A single high-level summary paragraph covering the main discussion and any decisions made.
+   - An `## Action Items` section listing action items that were explicitly discussed or follow naturally from the discussion as bullet points. Do not necessarily attribute action items to specific speakers.
+
+Transcript:
+---
+{transcript}
+---
+"""
+
+
+def format_size(num_bytes: int) -> str:
+    """Return a human-readable file size."""
+    value = float(num_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{num_bytes} B"
+
+
+def print_file_entry(label: str, path: Path) -> None:
+    resolved = path.resolve()
+    size = format_size(resolved.stat().st_size)
+    print(f"  {label}: {resolved} ({size})")
+
+
+def get_api_key() -> str | None:
+    key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    return key or None
+
+
+def get_model() -> str:
+    return os.environ.get("OPENROUTER_MODEL", "").strip() or DEFAULT_MODEL
+
+
+def stop_ffmpeg(proc: subprocess.Popen[bytes]) -> None:
+    """Gracefully stop ffmpeg so the output container is properly finalized."""
+    if proc.poll() is not None:
+        return
+    try:
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.write(b"q\n")
+            proc.stdin.flush()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def record_meeting(output_path: Path) -> Path:
+    """Record PulseAudio mic + monitor to output_path until the user presses Q."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg is not installed or not found in PATH.")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        "ffmpeg",
+        "-f",
+        "pulse",
+        "-i",
+        "default",
+        "-f",
+        "pulse",
+        "-i",
+        "default.monitor",
+        "-filter_complex",
+        "amix=inputs=2:duration=longest",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "32k",
+        str(output_path),
+    ]
+
+    print(f"Recording to: {output_path.resolve()}")
+    print("Press 'q' to stop recording and save.\n")
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+
+    fd: int | None = None
+    old_settings = None
+    if sys.stdin.isatty():
+        fd = sys.stdin.fileno()
+        old_settings = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+
+    try:
+        while proc.poll() is None:
+            if fd is None:
+                try:
+                    proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    continue
+                break
+
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if ready:
+                ch = os.read(fd, 1)
+                if ch in (b"q", b"Q"):
+                    print("\nStopping recording...")
+                    stop_ffmpeg(proc)
+                    break
+    except KeyboardInterrupt:
+        print("\nInterrupted, finalizing recording...")
+        stop_ffmpeg(proc)
+    finally:
+        if fd is not None and old_settings is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+
+    if not output_path.exists() or output_path.stat().st_size == 0:
+        raise RuntimeError(
+            f"Recording failed (ffmpeg exit code {proc.returncode}): "
+            f"no audio data saved to {output_path.resolve()}."
+        )
+
+    return output_path.resolve()
+
+
+def extract_audio_to_ogg(input_path: Path, output_path: Path) -> Path:
+    """Extract audio from a video or unsupported container into OGG Opus."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg is not installed or not found in PATH.")
+
+    print(f"Extracting audio from {input_path.resolve()} to {output_path.resolve()}...")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-i",
+            str(input_path),
+            "-vn",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "32k",
+            "-y",
+            str(output_path),
+        ],
+        check=True,
+    )
+    return output_path.resolve()
+
+
+def prepare_audio(input_path: Path) -> tuple[Path, str]:
+    """Return (audio_path, openrouter_format), converting only if necessary."""
+    suffix = input_path.suffix.lower()
+    if suffix in SUPPORTED_AUDIO_FORMATS:
+        audio_format = SUPPORTED_AUDIO_FORMATS[suffix]
+        return input_path.resolve(), audio_format
+
+    output_path = input_path.with_suffix(".ogg")
+    extracted = extract_audio_to_ogg(input_path, output_path)
+    return extracted, "ogg"
+
+
+def _extract_message_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return ""
+
+
+class _StatusTicker:
+    """Display an in-place elapsed timer while a blocking API call runs."""
+
+    _FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+    def __init__(self, message: str) -> None:
+        self.message = message
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._start = 0.0
+        self._is_tty = sys.stdout.isatty()
+
+    def _run(self) -> None:
+        idx = 0
+        while not self._stop.wait(0.2):
+            elapsed = time.monotonic() - self._start
+            frame = self._FRAMES[idx % len(self._FRAMES)]
+            sys.stdout.write(f"\r{frame} {self.message} ({elapsed:.0f}s)")
+            sys.stdout.flush()
+            idx += 1
+
+    def __enter__(self) -> _StatusTicker:
+        self._start = time.monotonic()
+        if self._is_tty:
+            sys.stdout.write(f"{self._FRAMES[0]} {self.message} (0s)")
+            sys.stdout.flush()
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        else:
+            print(f"{self.message}...", flush=True)
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        elapsed = time.monotonic() - self._start
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join(timeout=1.0)
+            status = "✗" if exc_type else "✓"
+            sys.stdout.write(f"\r\033[K{status} {self.message} ({elapsed:.1f}s)\n")
+            sys.stdout.flush()
+        elif exc_type is None:
+            print(f"Done ({elapsed:.1f}s).", flush=True)
+
+
+def call_openrouter(
+    api_key: str,
+    model: str,
+    messages: list[dict[str, object]],
+    max_tokens: int = MAX_OUTPUT_TOKENS,
+) -> str:
+    """Send a chat completion request to OpenRouter and return the generated text."""
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+    }
+    req = urllib.request.Request(
+        OPENROUTER_API_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "X-Title": "record-meeting",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        detail = raw
+        try:
+            err_json = json.loads(raw)
+            if isinstance(err_json, dict) and "error" in err_json:
+                err_obj = err_json["error"]
+                if isinstance(err_obj, dict):
+                    detail = err_obj.get("message", raw)
+                else:
+                    detail = str(err_obj)
+        except json.JSONDecodeError:
+            pass
+        raise RuntimeError(f"OpenRouter API error (HTTP {exc.code}): {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Failed to reach OpenRouter API: {exc.reason}") from exc
+
+    if isinstance(data, dict) and data.get("error"):
+        err_obj = data["error"]
+        detail = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+        raise RuntimeError(f"OpenRouter API error: {detail}")
+
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("OpenRouter returned an empty response with no choices.")
+
+    choice = choices[0]
+    message = choice.get("message") or {}
+    text = _extract_message_text(message.get("content")).strip()
+    finish_reason = choice.get("finish_reason")
+
+    if finish_reason == "length":
+        warning = "OpenRouter stopped early because the response exceeded the max_tokens limit."
+        if text:
+            print(f"Warning: {warning}", file=sys.stderr)
+            return text
+        raise RuntimeError(warning)
+
+    if not text:
+        details = [f"finish_reason={finish_reason!r}"]
+        native_reason = choice.get("native_finish_reason")
+        if native_reason is not None:
+            details.append(f"native_finish_reason={native_reason!r}")
+        provider = data.get("provider")
+        if provider:
+            details.append(f"provider={provider!r}")
+        gen_id = data.get("id")
+        if gen_id:
+            details.append(f"id={gen_id!r}")
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            details.append(
+                f"usage=(prompt={usage.get('prompt_tokens')}, "
+                f"completion={usage.get('completion_tokens')})"
+            )
+        raise RuntimeError(
+            f"OpenRouter returned empty text ({', '.join(details)})."
+        )
+
+    return text
+
+
+def split_audio_chunks(audio_path: Path, out_dir: Path, segment_seconds: int = CHUNK_DURATION_SECONDS) -> list[Path]:
+    """Split an audio file into stream-copied chunks without re-encoding."""
+    pattern = out_dir / f"chunk_%03d{audio_path.suffix.lower()}"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-i",
+            str(audio_path),
+            "-f",
+            "segment",
+            "-segment_time",
+            str(segment_seconds),
+            "-c",
+            "copy",
+            str(pattern),
+        ],
+        check=True,
+    )
+    chunks = sorted(out_dir.glob(f"chunk_*{audio_path.suffix.lower()}"))
+    return [c for c in chunks if c.stat().st_size > 0]
+
+
+def _transcribe_single(
+    audio_path: Path,
+    audio_format: str,
+    api_key: str,
+    model: str,
+    label: str | None = None,
+) -> str:
+    audio_b64 = base64.b64encode(audio_path.read_bytes()).decode("ascii")
+    payload_bytes = len(audio_b64)
+    target = label or str(audio_path.resolve())
+    messages: list[dict[str, object]] = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": TRANSCRIBE_PROMPT},
+                {
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": audio_b64,
+                        "format": audio_format,
+                    },
+                },
+            ],
+        }
+    ]
+    status = f"Uploading & processing {target} ({format_size(payload_bytes)} payload) with {model}"
+    with _StatusTicker(status):
+        return call_openrouter(api_key=api_key, model=model, messages=messages)
+
+
+def transcribe_audio(audio_path: Path, audio_format: str, api_key: str, model: str) -> str:
+    """Transcribe an audio file using OpenRouter, chunking large files automatically."""
+    size_bytes = audio_path.stat().st_size
+    if size_bytes > MAX_INLINE_AUDIO_BYTES:
+        if shutil.which("ffmpeg"):
+            print(
+                f"Audio is {format_size(size_bytes)} (> {format_size(MAX_INLINE_AUDIO_BYTES)}); "
+                f"splitting into {CHUNK_DURATION_SECONDS // 60}-minute chunks..."
+            )
+            with tempfile.TemporaryDirectory(prefix="recorder-chunks-") as tmp_dir:
+                chunks = split_audio_chunks(audio_path, Path(tmp_dir))
+                if len(chunks) > 1:
+                    parts: list[str] = []
+                    for idx, chunk in enumerate(chunks, start=1):
+                        chunk_label = f"chunk {idx}/{len(chunks)} ({format_size(chunk.stat().st_size)})"
+                        parts.append(
+                            _transcribe_single(
+                                chunk,
+                                audio_format,
+                                api_key,
+                                model,
+                                label=chunk_label,
+                            )
+                        )
+                    return "\n\n".join(parts)
+        else:
+            print(
+                f"Warning: audio is {format_size(size_bytes)} and ffmpeg is unavailable for chunking; "
+                "sending as a single request.",
+                file=sys.stderr,
+            )
+
+    return _transcribe_single(audio_path, audio_format, api_key, model)
+
+
+def summarize_transcript(transcript: str, api_key: str, model: str) -> str:
+    """Generate a focused markdown summary and action items from a transcript."""
+    messages: list[dict[str, object]] = [
+        {
+            "role": "user",
+            "content": SUMMARY_PROMPT_TEMPLATE.format(transcript=transcript),
+        }
+    ]
+    with _StatusTicker(f"Generating summary with {model}"):
+        return call_openrouter(api_key=api_key, model=model, messages=messages)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Record a meeting, transcribe it with OpenRouter, and generate a summary."
+    )
+    parser.add_argument(
+        "--transcribe",
+        "-t",
+        metavar="FILE",
+        help="Skip recording and transcribe/summarize an existing audio or video file.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    api_key = get_api_key()
+    model = get_model()
+
+    if args.transcribe:
+        input_path = Path(args.transcribe).expanduser().resolve()
+        if not input_path.is_file():
+            print(f"Error: File not found: {input_path}", file=sys.stderr)
+            return 1
+        if not api_key:
+            print(
+                "Error: OPENROUTER_API_KEY environment variable is not set. "
+                "Cannot transcribe.",
+                file=sys.stderr,
+            )
+            return 1
+        audio_path, audio_format = prepare_audio(input_path)
+    else:
+        if not api_key:
+            print(
+                "Warning: OPENROUTER_API_KEY is not set. "
+                "Recording will proceed, but transcription will be skipped afterward.",
+                file=sys.stderr,
+            )
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        output_path = RECORDINGS_DIR / f"{timestamp}-meeting.ogg"
+        try:
+            audio_path = record_meeting(output_path)
+        except RuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        print(f"\nSaved recording: {audio_path}")
+        if not api_key:
+            print(
+                "\nError: OPENROUTER_API_KEY environment variable is not set; "
+                "skipping transcription and summary.",
+                file=sys.stderr,
+            )
+            print(
+                f"To transcribe later, run: record --transcribe {audio_path}",
+                file=sys.stderr,
+            )
+            return 1
+        audio_format = "ogg"
+
+    transcript_path = audio_path.with_suffix(".txt")
+    summary_path = audio_path.with_name(f"{audio_path.stem}-summary.md")
+
+    try:
+        transcript = transcribe_audio(audio_path, audio_format, api_key, model)
+        transcript_path.write_text(transcript + "\n", encoding="utf-8")
+        print(f"Saved transcript: {transcript_path.resolve()}")
+
+        summary = summarize_transcript(transcript, api_key, model)
+        summary_path.write_text(summary + "\n", encoding="utf-8")
+        print(f"Saved summary: {summary_path.resolve()}")
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print("\nFiles created:")
+    print_file_entry("Recording", audio_path)
+    print_file_entry("Transcript", transcript_path)
+    print_file_entry("Summary", summary_path)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

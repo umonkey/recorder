@@ -1,0 +1,12 @@
+#!/bin/sh
+
+mkdir -p "$HOME/Recordings"
+
+OUTPUT="$HOME/Recordings/$(date +'%Y%m%d-%H%M%S')-meeting.ogg"
+
+ffmpeg -f pulse -i default -f pulse -i default.monitor \
+  -filter_complex amix=inputs=2:duration=longest \
+  -c:a libopus -b:a 32k \
+  $OUTPUT
+
+ls -ldh $OUTPUT

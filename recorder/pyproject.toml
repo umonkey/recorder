@@ -1,0 +1,6 @@
+[project]
+name = "recorder"
+version = "0.1.0"
+description = "Record meetings, transcribe audio, and generate summaries via OpenRouter."
+requires-python = ">=3.10"
+dependencies = []

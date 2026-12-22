@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+
+# Resolve relative file arguments before changing directory so
+# `record --transcribe ./call.ogg` works when symlinked in /usr/local/bin.
+ARGS=()
+expect_file=0
+for arg in "$@"; do
+  if [ "$expect_file" -eq 1 ]; then
+    ARGS+=("$(realpath -m "$arg")")
+    expect_file=0
+  elif [ "$arg" = "--transcribe" ] || [ "$arg" = "-t" ]; then
+    ARGS+=("$arg")
+    expect_file=1
+  elif [[ "$arg" == --transcribe=* ]]; then
+    value="${arg#--transcribe=}"
+    ARGS+=("--transcribe=$(realpath -m "$value")")
+  else
+    ARGS+=("$arg")
+  fi
+done
+
+cd "$REPO_DIR"
+exec uv run --project recorder python recorder/record.py "${ARGS[@]}"
