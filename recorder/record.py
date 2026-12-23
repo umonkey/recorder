@@ -27,6 +27,9 @@ MAX_OUTPUT_TOKENS = 65536
 # Inline base64 inflates file size by ~33%; split larger files into chunks.
 MAX_INLINE_AUDIO_BYTES = 10 * 1024 * 1024
 CHUNK_DURATION_SECONDS = 900  # 15 minutes
+SUB_SPLIT_FACTOR = 3
+MIN_CHUNK_SECONDS = 60
+MAX_SPLIT_DEPTH = 2
 RECORDINGS_DIR = Path.home() / "Recordings"
 
 # Formats accepted directly by OpenRouter/Gemini input_audio without conversion.
@@ -275,18 +278,130 @@ class _StatusTicker:
             print(f"Done ({elapsed:.1f}s).", flush=True)
 
 
+def format_cost(amount_usd: float) -> str:
+    """Format a USD cost with enough precision for small API calls."""
+    if 0 < amount_usd < 0.0001:
+        return f"${amount_usd:.6f}"
+    return f"${amount_usd:.4f}"
+
+
+class _CostTracker:
+    """Accumulate OpenRouter usage.cost across API calls."""
+
+    def __init__(self) -> None:
+        self.total_usd = 0.0
+        self.total_calls = 0
+        self.reported_calls = 0
+        self.cached_chunks = 0
+
+    def record(self, usage: object) -> None:
+        self.total_calls += 1
+        if isinstance(usage, dict):
+            cost = usage.get("cost")
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+                self.total_usd += float(cost)
+                self.reported_calls += 1
+
+    def summary(self) -> str | None:
+        if self.reported_calls == 0:
+            return None
+        label = "Total cost (this run)" if self.cached_chunks else "Total cost"
+        text = f"{label}: {format_cost(self.total_usd)}"
+        if self.reported_calls < self.total_calls:
+            text += f" ({self.reported_calls}/{self.total_calls} calls reported cost)"
+        return text
+
+
+class _EmptyResponseError(RuntimeError):
+    """Raised when OpenRouter returns a choice with no extractable message text."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        finish_reason: str | None = None,
+        native_finish_reason: str | None = None,
+        reasoning_tokens: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.finish_reason = finish_reason
+        self.native_finish_reason = native_finish_reason
+        self.reasoning_tokens = reasoning_tokens
+
+    @property
+    def is_content_filter(self) -> bool:
+        return (
+            self.finish_reason == "content_filter"
+            or str(self.native_finish_reason or "").upper() == "SAFETY"
+        )
+
+
+def _format_empty_response_details(
+    data: dict[str, object],
+    choice: dict[str, object],
+    message: dict[str, object],
+) -> tuple[str, int | None]:
+    finish_reason = choice.get("finish_reason")
+    native_reason = choice.get("native_finish_reason")
+    details = [f"finish_reason={finish_reason!r}"]
+    if native_reason is not None:
+        details.append(f"native_finish_reason={native_reason!r}")
+    provider = data.get("provider")
+    if provider:
+        details.append(f"provider={provider!r}")
+    gen_id = data.get("id")
+    if gen_id:
+        details.append(f"id={gen_id!r}")
+
+    reasoning_tokens: int | None = None
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        usage_parts = [
+            f"prompt={usage.get('prompt_tokens')}",
+            f"completion={usage.get('completion_tokens')}",
+        ]
+        comp_details = usage.get("completion_tokens_details")
+        if isinstance(comp_details, dict) and comp_details.get("reasoning_tokens") is not None:
+            rt = comp_details.get("reasoning_tokens")
+            if isinstance(rt, int):
+                reasoning_tokens = rt
+            usage_parts.append(f"reasoning={rt}")
+        details.append(f"usage=({', '.join(usage_parts)})")
+
+    if message:
+        details.append(f"message_keys={sorted(message.keys())!r}")
+        raw_content = message.get("content")
+        if isinstance(raw_content, list):
+            details.append(f"content_type=list(len={len(raw_content)})")
+        elif raw_content is not None and raw_content != "":
+            details.append(f"content_type={type(raw_content).__name__}")
+        for key in ("reasoning", "reasoning_content"):
+            val = message.get(key)
+            if isinstance(val, str) and val:
+                details.append(f"{key}_len={len(val)}")
+        reasoning_details = message.get("reasoning_details")
+        if isinstance(reasoning_details, list) and reasoning_details:
+            details.append(f"reasoning_details=list(len={len(reasoning_details)})")
+
+    return ", ".join(details), reasoning_tokens
+
+
 def call_openrouter(
     api_key: str,
     model: str,
     messages: list[dict[str, object]],
     max_tokens: int = MAX_OUTPUT_TOKENS,
+    reasoning: dict[str, object] | None = None,
+    cost_tracker: _CostTracker | None = None,
 ) -> str:
     """Send a chat completion request to OpenRouter and return the generated text."""
-    payload = {
+    payload: dict[str, object] = {
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
     }
+    if reasoning is not None:
+        payload["reasoning"] = reasoning
     req = urllib.request.Request(
         OPENROUTER_API_URL,
         data=json.dumps(payload).encode("utf-8"),
@@ -323,6 +438,9 @@ def call_openrouter(
         detail = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
         raise RuntimeError(f"OpenRouter API error: {detail}")
 
+    if cost_tracker is not None and isinstance(data, dict):
+        cost_tracker.record(data.get("usage"))
+
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError("OpenRouter returned an empty response with no choices.")
@@ -340,24 +458,13 @@ def call_openrouter(
         raise RuntimeError(warning)
 
     if not text:
-        details = [f"finish_reason={finish_reason!r}"]
         native_reason = choice.get("native_finish_reason")
-        if native_reason is not None:
-            details.append(f"native_finish_reason={native_reason!r}")
-        provider = data.get("provider")
-        if provider:
-            details.append(f"provider={provider!r}")
-        gen_id = data.get("id")
-        if gen_id:
-            details.append(f"id={gen_id!r}")
-        usage = data.get("usage")
-        if isinstance(usage, dict):
-            details.append(
-                f"usage=(prompt={usage.get('prompt_tokens')}, "
-                f"completion={usage.get('completion_tokens')})"
-            )
-        raise RuntimeError(
-            f"OpenRouter returned empty text ({', '.join(details)})."
+        summary, reasoning_tokens = _format_empty_response_details(data, choice, message)
+        raise _EmptyResponseError(
+            f"OpenRouter returned empty text ({summary}).",
+            finish_reason=finish_reason if isinstance(finish_reason, str) else None,
+            native_finish_reason=native_reason if isinstance(native_reason, str) else None,
+            reasoning_tokens=reasoning_tokens,
         )
 
     return text
@@ -387,12 +494,44 @@ def split_audio_chunks(audio_path: Path, out_dir: Path, segment_seconds: int = C
     return [c for c in chunks if c.stat().st_size > 0]
 
 
+def _chunk_cache_dir(audio_path: Path) -> Path:
+    return audio_path.parent / f".{audio_path.stem}-chunks"
+
+
+def _prepare_cache_dir(cache_dir: Path, audio_path: Path, segment_seconds: int) -> None:
+    stat = audio_path.stat()
+    expected = {
+        "source_size": stat.st_size,
+        "source_mtime_ns": stat.st_mtime_ns,
+        "segment_seconds": segment_seconds,
+    }
+    meta_path = cache_dir / "meta.json"
+    if cache_dir.is_dir() and meta_path.is_file():
+        try:
+            existing = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            existing = None
+        if existing == expected:
+            return
+    if cache_dir.is_dir():
+        shutil.rmtree(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text(json.dumps(expected, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(text, encoding="utf-8")
+    tmp_path.replace(path)
+
+
 def _transcribe_single(
     audio_path: Path,
     audio_format: str,
     api_key: str,
     model: str,
     label: str | None = None,
+    cost_tracker: _CostTracker | None = None,
 ) -> str:
     audio_b64 = base64.b64encode(audio_path.read_bytes()).decode("ascii")
     payload_bytes = len(audio_b64)
@@ -413,11 +552,116 @@ def _transcribe_single(
         }
     ]
     status = f"Uploading & processing {target} ({format_size(payload_bytes)} payload) with {model}"
-    with _StatusTicker(status):
-        return call_openrouter(api_key=api_key, model=model, messages=messages)
+    try:
+        with _StatusTicker(status):
+            return call_openrouter(
+                api_key=api_key,
+                model=model,
+                messages=messages,
+                cost_tracker=cost_tracker,
+            )
+    except _EmptyResponseError as exc:
+        if exc.is_content_filter or exc.finish_reason != "stop":
+            raise
+        print(
+            f"Warning: {exc}\n"
+            f"Retrying {target} with reasoning disabled...",
+            file=sys.stderr,
+        )
+        retry_status = f"Retrying {target} (reasoning disabled) with {model}"
+        try:
+            with _StatusTicker(retry_status):
+                return call_openrouter(
+                    api_key=api_key,
+                    model=model,
+                    messages=messages,
+                    reasoning={"enabled": False},
+                    cost_tracker=cost_tracker,
+                )
+        except _EmptyResponseError:
+            raise
+        except RuntimeError as retry_exc:
+            print(
+                f"Warning: retry with reasoning disabled failed ({retry_exc}).",
+                file=sys.stderr,
+            )
+            raise exc from retry_exc
 
 
-def transcribe_audio(audio_path: Path, audio_format: str, api_key: str, model: str) -> str:
+def _transcribe_chunk_with_fallback(
+    chunk_path: Path,
+    audio_format: str,
+    api_key: str,
+    model: str,
+    cache_dir: Path,
+    cache_key: str,
+    label: str,
+    segment_seconds: int,
+    depth: int = 0,
+    cost_tracker: _CostTracker | None = None,
+) -> str:
+    cache_file = cache_dir / f"{cache_key}.txt"
+    if cache_file.is_file():
+        cached = cache_file.read_text(encoding="utf-8").strip()
+        if cached:
+            if cost_tracker is not None:
+                cost_tracker.cached_chunks += 1
+            print(f"• Skipping {label} (cached)")
+            return cached
+
+    try:
+        text = _transcribe_single(
+            chunk_path,
+            audio_format,
+            api_key,
+            model,
+            label=label,
+            cost_tracker=cost_tracker,
+        )
+    except _EmptyResponseError as exc:
+        next_seconds = max(MIN_CHUNK_SECONDS, segment_seconds // SUB_SPLIT_FACTOR)
+        if not exc.is_content_filter or depth >= MAX_SPLIT_DEPTH or next_seconds >= segment_seconds:
+            raise
+        print(
+            f"Warning: {label} was blocked by the content filter; "
+            f"retrying as {next_seconds // 60}m{next_seconds % 60:02d}s sub-chunks...",
+            file=sys.stderr,
+        )
+        with tempfile.TemporaryDirectory(prefix="recorder-subchunks-") as sub_dir:
+            sub_chunks = split_audio_chunks(chunk_path, Path(sub_dir), segment_seconds=next_seconds)
+            if len(sub_chunks) <= 1:
+                raise
+            sub_parts: list[str] = []
+            for sub_idx, sub_chunk in enumerate(sub_chunks, start=1):
+                sub_key = f"{cache_key}_{sub_idx:02d}"
+                sub_label = f"{label} part {sub_idx}/{len(sub_chunks)} ({format_size(sub_chunk.stat().st_size)})"
+                sub_parts.append(
+                    _transcribe_chunk_with_fallback(
+                        sub_chunk,
+                        audio_format,
+                        api_key,
+                        model,
+                        cache_dir,
+                        sub_key,
+                        sub_label,
+                        next_seconds,
+                        depth=depth + 1,
+                        cost_tracker=cost_tracker,
+                    )
+                )
+            text = "\n\n".join(sub_parts)
+
+    _write_text_atomic(cache_file, text + "\n")
+    return text
+
+
+def transcribe_audio(
+    audio_path: Path,
+    audio_format: str,
+    api_key: str,
+    model: str,
+    cost_tracker: _CostTracker | None = None,
+) -> str:
     """Transcribe an audio file using OpenRouter, chunking large files automatically."""
     size_bytes = audio_path.stat().st_size
     if size_bytes > MAX_INLINE_AUDIO_BYTES:
@@ -426,22 +670,38 @@ def transcribe_audio(audio_path: Path, audio_format: str, api_key: str, model: s
                 f"Audio is {format_size(size_bytes)} (> {format_size(MAX_INLINE_AUDIO_BYTES)}); "
                 f"splitting into {CHUNK_DURATION_SECONDS // 60}-minute chunks..."
             )
+            cache_dir = _chunk_cache_dir(audio_path)
+            _prepare_cache_dir(cache_dir, audio_path, CHUNK_DURATION_SECONDS)
             with tempfile.TemporaryDirectory(prefix="recorder-chunks-") as tmp_dir:
                 chunks = split_audio_chunks(audio_path, Path(tmp_dir))
                 if len(chunks) > 1:
                     parts: list[str] = []
-                    for idx, chunk in enumerate(chunks, start=1):
-                        chunk_label = f"chunk {idx}/{len(chunks)} ({format_size(chunk.stat().st_size)})"
-                        parts.append(
-                            _transcribe_single(
-                                chunk,
-                                audio_format,
-                                api_key,
-                                model,
-                                label=chunk_label,
+                    try:
+                        for idx, chunk in enumerate(chunks, start=1):
+                            chunk_label = f"chunk {idx}/{len(chunks)} ({format_size(chunk.stat().st_size)})"
+                            parts.append(
+                                _transcribe_chunk_with_fallback(
+                                    chunk,
+                                    audio_format,
+                                    api_key,
+                                    model,
+                                    cache_dir,
+                                    f"chunk_{idx:03d}",
+                                    chunk_label,
+                                    CHUNK_DURATION_SECONDS,
+                                    cost_tracker=cost_tracker,
+                                )
                             )
+                    except RuntimeError:
+                        print(
+                            f"Completed chunks are cached in {cache_dir}. "
+                            "Re-run the command (or set OPENROUTER_MODEL) to resume.",
+                            file=sys.stderr,
                         )
+                        raise
+                    shutil.rmtree(cache_dir, ignore_errors=True)
                     return "\n\n".join(parts)
+            shutil.rmtree(cache_dir, ignore_errors=True)
         else:
             print(
                 f"Warning: audio is {format_size(size_bytes)} and ffmpeg is unavailable for chunking; "
@@ -449,10 +709,21 @@ def transcribe_audio(audio_path: Path, audio_format: str, api_key: str, model: s
                 file=sys.stderr,
             )
 
-    return _transcribe_single(audio_path, audio_format, api_key, model)
+    return _transcribe_single(
+        audio_path,
+        audio_format,
+        api_key,
+        model,
+        cost_tracker=cost_tracker,
+    )
 
 
-def summarize_transcript(transcript: str, api_key: str, model: str) -> str:
+def summarize_transcript(
+    transcript: str,
+    api_key: str,
+    model: str,
+    cost_tracker: _CostTracker | None = None,
+) -> str:
     """Generate a focused markdown summary and action items from a transcript."""
     messages: list[dict[str, object]] = [
         {
@@ -461,7 +732,12 @@ def summarize_transcript(transcript: str, api_key: str, model: str) -> str:
         }
     ]
     with _StatusTicker(f"Generating summary with {model}"):
-        return call_openrouter(api_key=api_key, model=model, messages=messages)
+        return call_openrouter(
+            api_key=api_key,
+            model=model,
+            messages=messages,
+            cost_tracker=cost_tracker,
+        )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -527,22 +803,29 @@ def main(argv: list[str] | None = None) -> int:
     transcript_path = audio_path.with_suffix(".txt")
     summary_path = audio_path.with_name(f"{audio_path.stem}-summary.md")
 
+    cost_tracker = _CostTracker()
     try:
-        transcript = transcribe_audio(audio_path, audio_format, api_key, model)
+        transcript = transcribe_audio(audio_path, audio_format, api_key, model, cost_tracker=cost_tracker)
         transcript_path.write_text(transcript + "\n", encoding="utf-8")
         print(f"Saved transcript: {transcript_path.resolve()}")
 
-        summary = summarize_transcript(transcript, api_key, model)
+        summary = summarize_transcript(transcript, api_key, model, cost_tracker=cost_tracker)
         summary_path.write_text(summary + "\n", encoding="utf-8")
         print(f"Saved summary: {summary_path.resolve()}")
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        cost_summary = cost_tracker.summary()
+        if cost_summary:
+            print(cost_summary, file=sys.stderr)
         return 1
 
     print("\nFiles created:")
     print_file_entry("Recording", audio_path)
     print_file_entry("Transcript", transcript_path)
     print_file_entry("Summary", summary_path)
+    cost_summary = cost_tracker.summary()
+    if cost_summary:
+        print(f"\n{cost_summary}")
     return 0
 
 
