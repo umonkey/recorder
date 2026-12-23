@@ -740,6 +740,63 @@ def summarize_transcript(
         )
 
 
+def commit_and_push_outputs(original_name: str, text_files: list[Path]) -> None:
+    """If the output folder is inside a git repo, commit text outputs and try to push."""
+    if not text_files or not shutil.which("git"):
+        return
+
+    output_dir = text_files[0].resolve().parent
+    probe = subprocess.run(
+        ["git", "-C", str(output_dir), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode != 0:
+        return
+
+    repo_root = Path(probe.stdout.strip())
+    file_args = [str(path.resolve()) for path in text_files]
+
+    add_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "add", "--", *file_args],
+        capture_output=True,
+        text=True,
+    )
+    if add_proc.returncode != 0:
+        detail = (add_proc.stderr or add_proc.stdout).strip()
+        print(f"Warning: git add failed ({detail}).", file=sys.stderr)
+        return
+
+    diff_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "diff", "--cached", "--quiet", "--", *file_args],
+        capture_output=True,
+        text=True,
+    )
+    if diff_proc.returncode == 0:
+        return
+
+    commit_msg = f"added {original_name}"
+    commit_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "commit", "-m", commit_msg, "--", *file_args],
+        capture_output=True,
+        text=True,
+    )
+    if commit_proc.returncode != 0:
+        detail = (commit_proc.stderr or commit_proc.stdout).strip()
+        print(f"Warning: git commit failed ({detail}).", file=sys.stderr)
+        return
+
+    push_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "push"],
+        capture_output=True,
+        text=True,
+    )
+    if push_proc.returncode == 0:
+        print(f"\nCommitted and pushed: {commit_msg}")
+    else:
+        print(f"\nCommitted: {commit_msg}")
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Record a meeting, transcribe it with OpenRouter, and generate a summary."
@@ -771,6 +828,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
         audio_path, audio_format = prepare_audio(input_path)
+        original_name = input_path.name
     else:
         if not api_key:
             print(
@@ -799,6 +857,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
         audio_format = "ogg"
+        original_name = audio_path.name
 
     transcript_path = audio_path.with_suffix(".txt")
     summary_path = audio_path.with_name(f"{audio_path.stem}-summary.md")
@@ -826,6 +885,7 @@ def main(argv: list[str] | None = None) -> int:
     cost_summary = cost_tracker.summary()
     if cost_summary:
         print(f"\n{cost_summary}")
+    commit_and_push_outputs(original_name, [transcript_path, summary_path])
     return 0
 
 
